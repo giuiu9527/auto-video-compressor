@@ -6,10 +6,8 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from threading import Lock
 from typing import Optional
 
 from PySide6.QtCore import QThread, Qt, QTimer, Signal
@@ -28,7 +26,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem,
 )
 
-from compressor import SourceNotReadyError, VideoCompressor
+from compression_worker import VideoCompressorWorker
 from config import (
     APP_DIR, APP_ICON_PATH, APP_VERSION, OUTPUT_DIR_NAME, SETTINGS_FILE, VIDEO_EXTS,
     CompressionConfig, WatchConfig, is_under_dir, resolve_output_dir,
@@ -36,12 +34,10 @@ from config import (
 from scanner import FileStatus, FolderWatcherWorker, ScannedFile
 from params_form import CompressionParamsForm
 from templates import TemplateManagerDialog, TemplateStore, ask_template_name
-from utils import format_time, now_str, restart_stable_wait
+from utils import format_time, now_str
 
 # 手动压缩列表项状态（存于 Qt.UserRole + 1）
 ST_WAITING, ST_QUEUED, ST_DONE, ST_FAILED, ST_SKIPPED = "waiting", "queued", "done", "failed", "skipped"
-# 源文件未同步完整时，最多自动重试的次数
-MAX_NOT_READY_RETRIES = 3
 ROLE_STATE = Qt.UserRole + 1
 ROLE_ROOT = Qt.UserRole + 2  # 手动条目的相对路径基准目录（自定义保存目录时保留其下的父文件夹结构）
 FOLLOW_MAIN = "__main__"  # 手动压缩“跟随主界面参数”
@@ -133,6 +129,8 @@ class MainWindow(QMainWindow):
         self.scan_once_worker: Optional[FolderWatcherWorker] = None
         self.compressor_worker: Optional[VideoCompressorWorker] = None
         self.manual_compressor_worker: Optional[VideoCompressorWorker] = None
+        self._stopping_workers: set[QThread] = set()
+        self._offline_workers: set[QThread] = set()
         self._post_show_tasks_started = False
 
         self._build_ui()
@@ -449,6 +447,12 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self.status_path)
 
     def set_status(self, text: str, level: str = "ok") -> None:
+        if self._offline_workers:
+            if self.compressor_worker in self._offline_workers:
+                text = "⏸ 监控目录掉线，压缩已暂停，恢复后自动重试"
+            else:
+                text = "⏸ 手动任务来源掉线，恢复后自动重试"
+            level = "error"
         self.status_text.setText(text)
         if level == "ok":     self.status_dot.setObjectName("StatusDot")
         elif level == "busy": self.status_dot.setObjectName("StatusDotBusy")
@@ -619,12 +623,23 @@ class MainWindow(QMainWindow):
         if menu.exec(self.manual_list.viewport().mapToGlobal(pos)) == act_delete:
             self._remove_manual_selected()
 
-    def _start_compressor_worker(self) -> None:
+    def _on_storage_changed(self, offline: bool) -> None:
+        worker = self.sender()
+        if worker is None or worker not in (self.compressor_worker, self.manual_compressor_worker):
+            return
+        if offline:
+            self._offline_workers.add(worker)
+        else:
+            self._offline_workers.discard(worker)
+        self.set_status("后台监控已启动" if self.watcher_worker else "手动压缩运行中", "busy")
+
+    def _start_compressor_worker(self, watch_root: Path) -> None:
         """启动自动监控专用的压缩队列。"""
         if self.compressor_worker:
             return
         self.c_cfg = self.collect_compression_config()
-        self.compressor_worker = VideoCompressorWorker(self.c_cfg)
+        self.compressor_worker = VideoCompressorWorker(self.c_cfg, watch_root)
+        self.compressor_worker.storage_signal.connect(self._on_storage_changed)
         self.compressor_worker.file_progress_signal.connect(self._on_file_progress_update)
         self.compressor_worker.log_signal.connect(self.log)
         self.compressor_worker.start()
@@ -675,6 +690,7 @@ class MainWindow(QMainWindow):
             return
         if not self.manual_compressor_worker:
             worker = VideoCompressorWorker(self._manual_config())
+            worker.storage_signal.connect(self._on_storage_changed)
             worker.file_progress_signal.connect(self._on_manual_file_progress_update)
             worker.queue_idle_signal.connect(self._on_manual_queue_idle)
             worker.log_signal.connect(self.log)
@@ -682,10 +698,21 @@ class MainWindow(QMainWindow):
             worker.start()
         self._submit_manual_items(items)
 
+    def _stop_worker(self, worker: VideoCompressorWorker | FolderWatcherWorker) -> None:
+        # 盘符丢失时系统调用可能还没有返回，保留线程对象至 finished，避免 QThread 被提前销毁。
+        self._offline_workers.discard(worker)
+        self._stopping_workers.add(worker)
+        worker.finished.connect(self._on_worker_stopped)
+        worker.stop()
+        if worker.wait(250):
+            self._stopping_workers.discard(worker)
+
+    def _on_worker_stopped(self) -> None:
+        self._stopping_workers.discard(self.sender())
+
     def _stop_manual_compress(self) -> None:
         if self.manual_compressor_worker:
-            self.manual_compressor_worker.stop()
-            self.manual_compressor_worker.wait(2000)
+            self._stop_worker(self.manual_compressor_worker)
             self.manual_compressor_worker = None
         # 未完成的条目恢复为待处理，之后可重新提交
         for i in range(self.manual_list.count()):
@@ -695,9 +722,13 @@ class MainWindow(QMainWindow):
         self.btn_manual_stop.setEnabled(False)
         if not self.watcher_worker:
             self.set_status("就绪 (手动压缩已停止)", "ok")
+        else:
+            self.set_status("后台监控已启动", "busy")
         self.log("■ 手动压缩已停止。")
 
     def _on_manual_file_progress_update(self, src_path: Path, status_str: str, progress: int) -> None:
+        if self.sender() is not None and self.sender() is not self.manual_compressor_worker:
+            return
         key = self._path_key(src_path)
         for i in range(self.manual_list.count()):
             item = self.manual_list.item(i)
@@ -706,6 +737,8 @@ class MainWindow(QMainWindow):
                     self._set_manual_item(item, ST_DONE, "✅ 已完成")
                 elif status_str == FileStatus.FAILED:
                     self._set_manual_item(item, ST_FAILED, "❌ 压缩失败")
+                elif status_str in (FileStatus.OFFLINE, FileStatus.RETRY_READ):
+                    self._set_manual_item(item, ST_QUEUED, status_str)
                 elif status_str == FileStatus.RETRY_LATER:
                     # 手动列表不会自动重扫：恢复为待处理，同步完成后再点开始即可
                     self._set_manual_item(item, ST_WAITING, "⏳ 源文件未同步完整，稍后重新开始")
@@ -939,6 +972,8 @@ class MainWindow(QMainWindow):
 
     # ── 扫描与表格渲染 ────────────────────────────────────
     def _on_scan_completed(self, items: list[ScannedFile]) -> None:
+        if self.sender() is not None and self.sender() not in (self.watcher_worker, self.scan_once_worker):
+            return
         self.table.setRowCount(len(items))
         waiting_count = 0
         completed_count = 0
@@ -969,6 +1004,9 @@ class MainWindow(QMainWindow):
             elif item.status.startswith("⏩"):
                 it_status.setForeground(QColor("#95a5a6"))
                 skipped_count += 1
+            elif item.status in (FileStatus.OFFLINE, FileStatus.RETRY_READ):
+                it_status.setForeground(QColor("#e67e22"))
+                waiting_count += 1
             elif item.status.startswith("⏳"):
                 it_status.setForeground(QColor("#e67e22"))
                 skipped_count += 1
@@ -1094,27 +1132,23 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         self.set_status("监控运行中", "busy")
 
-        # 启动压缩执行器（手动压缩与自动监控共享同一队列）
-        self._start_compressor_worker()
+        self._start_compressor_worker(Path(w_cfg.watch_dir))
 
         # 启动文件夹扫描器
         self.watcher_worker = FolderWatcherWorker(w_cfg)
         self.watcher_worker.scan_completed_signal.connect(self._on_scan_completed)
         self.watcher_worker.log_signal.connect(self.log)
-        self.watcher_worker.status_signal.connect(lambda msg: self.set_status(msg, "busy"))
         self.watcher_worker.start()
 
         self.log(f"▶ 自动监控与压缩引擎已全面启动，根目录: {w_cfg.watch_dir}")
 
     def stop_watching(self) -> None:
         if self.watcher_worker:
-            self.watcher_worker.stop()
-            self.watcher_worker.wait(2000)
+            self._stop_worker(self.watcher_worker)
             self.watcher_worker = None
 
         if self.compressor_worker:
-            self.compressor_worker.stop()
-            self.compressor_worker.wait(2000)
+            self._stop_worker(self.compressor_worker)
             self.compressor_worker = None
 
         self.btn_start.setEnabled(True)
@@ -1122,14 +1156,34 @@ class MainWindow(QMainWindow):
         self.set_status("就绪 (监控已停止)", "ok")
         self.log("■ 监控与压缩引擎已停止。")
 
+    def closeEvent(self, event) -> None:
+        if self.watcher_worker or self.compressor_worker:
+            self.stop_watching()
+        if self.manual_compressor_worker:
+            self._stop_manual_compress()
+        if self.scan_once_worker:
+            self.scan_once_worker.stop()
+        threads = [*self._stopping_workers, self.scan_once_worker,
+                   getattr(self, "update_worker", None), getattr(self, "server_update_worker", None)]
+        if any(worker and worker.isRunning() for worker in threads):
+            event.ignore()
+            self.set_status("正在等待后台任务退出…", "busy")
+            QTimer.singleShot(200, self.close)
+            return
+        super().closeEvent(event)
+
     _PROGRESS_STATUS_COLORS = {
         FileStatus.PROCESSING: "#1f6fb2",
         FileStatus.COMPLETED: "#2ecc71",
         FileStatus.FAILED: "#e74c3c",
         FileStatus.RETRY_LATER: "#e67e22",
+        FileStatus.OFFLINE: "#e67e22",
+        FileStatus.RETRY_READ: "#e67e22",
     }
 
     def _on_file_progress_update(self, src_path: Path, status_str: str, progress: int) -> None:
+        if self.sender() is not None and self.sender() is not self.compressor_worker:
+            return
         if self.watcher_worker:
             if status_str == FileStatus.RETRY_LATER:
                 # 忘掉该文件的状态，让后续扫描重新走冷却/完整性检查后再入队
@@ -1162,143 +1216,3 @@ class MainWindow(QMainWindow):
             if item and item.text().casefold() == target:
                 return r
         return -1
-
-
-# ── 后台压缩队列处理线程 ──────────────────────────────────
-class VideoCompressorWorker(QThread):
-    file_progress_signal = Signal(object, str, int)
-    log_signal = Signal(str)
-    queue_idle_signal = Signal()
-
-    def __init__(self, c_cfg: CompressionConfig) -> None:
-        super().__init__()
-        self.c_cfg = c_cfg
-        self.queue: list[Path] = []
-        self.active_set: set[str] = set()
-        self.ever_enqueued: set[str] = set()  # 记录所有曾入队的文件，防止重复压缩
-        self.task_cfgs: dict[str, CompressionConfig] = {}  # 任务专用参数（如手动模板）
-        self.task_out_dirs: dict[str, Path] = {}  # 任务输出目录；缺省为源视频同级 YS
-        self.not_ready_retries: dict[str, int] = {}  # 源文件未同步完整导致的重试次数
-        self._queue_lock = Lock()
-        self._active_lock = Lock()
-        self._has_received_work = False
-        self._idle_reported = False
-        self._stop_requested = False
-
-    def is_busy(self) -> bool:
-        """队列中仍有待处理或正在压缩的任务。"""
-        with self._queue_lock:
-            if self.queue:
-                return True
-        with self._active_lock:
-            return bool(self.active_set)
-
-    def enqueue(self, video_path: Path, cfg: Optional[CompressionConfig] = None,
-                out_dir: Optional[Path] = None) -> None:
-        """入队压缩（自动去重：同一文件在本轮监控中只会被压缩一次）。
-        cfg 为该任务专用的压缩参数，缺省使用线程创建时的参数。"""
-        path_str = str(video_path)
-        with self._queue_lock:
-            if path_str not in self.ever_enqueued:
-                self.ever_enqueued.add(path_str)
-                if cfg is not None:
-                    self.task_cfgs[path_str] = cfg
-                if out_dir is not None:
-                    self.task_out_dirs[path_str] = out_dir
-                self.queue.append(video_path)
-                self._has_received_work = True
-                self._idle_reported = False
-
-    def force_enqueue(self, video_path: Path, out_dir: Optional[Path] = None) -> None:
-        """强制入队（忽略去重历史，用于右键手动强制压缩）。"""
-        path_str = str(video_path)
-        with self._queue_lock, self._active_lock:
-            if path_str not in self.active_set:
-                self.ever_enqueued.add(path_str)
-                if out_dir is not None:
-                    self.task_out_dirs[path_str] = out_dir
-                self.queue.append(video_path)
-                self._has_received_work = True
-                self._idle_reported = False
-
-    def cancel_queued(self, video_path: Path) -> bool:
-        """移除尚未启动的任务；正在压缩的文件不会被强制中断。"""
-        path_str = str(video_path)
-        with self._queue_lock:
-            original_count = len(self.queue)
-            self.queue = [p for p in self.queue if str(p) != path_str]
-            self.task_cfgs.pop(path_str, None)
-            self.task_out_dirs.pop(path_str, None)
-            if len(self.queue) < original_count:
-                self.ever_enqueued.discard(path_str)
-                return True
-        return False
-
-    def stop(self) -> None:
-        self._stop_requested = True
-
-    def emit_log(self, msg: str) -> None:
-        self.log_signal.emit(msg)
-
-    def _compress_one(self, target: Path) -> None:
-        path_str = str(target)
-        with self._queue_lock:
-            cfg = self.task_cfgs.pop(path_str, None) or self.c_cfg
-            out_dir = self.task_out_dirs.pop(path_str, None)
-        compressor = VideoCompressor(cfg, self.emit_log, lambda: self._stop_requested)
-        # active_set.add 已在 run() 中 pool.submit 之前完成，此处无需重复添加
-        self.file_progress_signal.emit(target, FileStatus.PROCESSING, 0)
-        try:
-            def file_pct(pct: int):
-                self.file_progress_signal.emit(target, FileStatus.PROCESSING, pct)
-
-            compressor.compress(target, out_dir=out_dir, progress_cb=file_pct)
-            self.file_progress_signal.emit(target, FileStatus.COMPLETED, 100)
-        except SourceNotReadyError as exc:
-            retries = self.not_ready_retries.get(path_str, 0) + 1
-            self.not_ready_retries[path_str] = retries
-            if retries > MAX_NOT_READY_RETRIES:
-                self.emit_log(f"压缩任务失败 [{target.name}]: {exc}（已重试 {MAX_NOT_READY_RETRIES} 次，放弃）")
-                self.file_progress_signal.emit(target, FileStatus.FAILED, 0)
-            else:
-                self.emit_log(f"⚠ [{target.name}] {exc}；等待同步稳定后自动重试 ({retries}/{MAX_NOT_READY_RETRIES})")
-                with self._queue_lock:
-                    self.ever_enqueued.discard(path_str)  # 允许后续扫描再次入队
-                    if cfg is not self.c_cfg:
-                        self.task_cfgs[path_str] = cfg
-                    if out_dir is not None:
-                        self.task_out_dirs[path_str] = out_dir
-                restart_stable_wait(target)  # 从现在起重新等满冷却时间
-                self.file_progress_signal.emit(target, FileStatus.RETRY_LATER, 0)
-        except Exception as exc:
-            self.emit_log(f"压缩任务失败 [{target.name}]: {exc}")
-            self.file_progress_signal.emit(target, FileStatus.FAILED, 0)
-        finally:
-            with self._active_lock:
-                self.active_set.discard(path_str)
-
-    def run(self) -> None:
-        workers = max(1, self.c_cfg.max_workers)
-        import time
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = []
-            while not self._stop_requested:
-                with self._queue_lock:
-                    target = self.queue.pop(0) if self.queue else None
-                if target is None:
-                    with self._active_lock:
-                        has_active_work = bool(self.active_set)
-                    if self._has_received_work and not has_active_work and not self._idle_reported:
-                        self._idle_reported = True
-                        self.queue_idle_signal.emit()
-                    time.sleep(0.5)
-                    continue
-                if self._stop_requested:
-                    break
-
-                # 在提交到线程池之前就加入 active_set，
-                # 消除 pop 与 _compress_one 之间的去重空窗期
-                with self._active_lock:
-                    self.active_set.add(str(target))
-                fut = pool.submit(self._compress_one, target)
-                futures.append(fut)

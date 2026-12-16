@@ -1,7 +1,7 @@
 # 🎬 AutoVideoCompressor — 视频自动循环监控压缩工具
 
 <p align="center">
-  <img src="https://img.shields.io/badge/版本-v1.1.2-blue?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/版本-v1.2.9-blue?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/平台-Windows_10%2F11-green?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/框架-PySide6_(Qt_6)-orange?style=flat-square" alt="Framework">
   <img src="https://img.shields.io/badge/编码器-FFmpeg_+_NVENC-red?style=flat-square" alt="Encoder">
@@ -19,6 +19,7 @@
 | 功能 | 说明 |
 |------|------|
 | 🔄 **自动循环扫描** | 对目标文件夹及所有子目录进行定时自动扫描，发现新视频自动加入压缩队列 |
+| ⏸ **云盘掉线自动暂停** | 监控目录断开时保留队列，恢复稳定 3 秒后重试中断的视频并继续排队任务 |
 | 🚀 **快速启动** | 窗口优先显示，历史目录扫描与版本检查延后在后台执行 |
 | 🛡️ **4 重防冲突机制** | 临时文件过滤 → 句柄独占检测 → mtime 冷却期 → ffprobe 容器校验，绝不误压正在写入的文件 |
 | ⏱️ **实时冷却倒计时** | 正在冷却等待的文件显示精确剩余秒数（如 `⏳ 暂跳过 (还需 45s 冷却)`） |
@@ -31,6 +32,14 @@
 | 🔄 **自动更新** | 启动时静默检查 GitHub Release 新版本，一键下载更新 |
 
 ---
+
+## 云盘中断后怎么继续
+
+开启自动监控后，程序会在后台检查监控目录。目录不可用时，底部状态栏会提示暂停，运行日志会记录掉线和恢复时间。保持程序运行即可，无需手动点击停止或强制压缩。手动队列按来源盘符或网络共享分别暂停。
+
+中断的视频会从头压缩，校验通过后才生成正式文件。目录仍可用但单个文件暂时读不到时，会分别等待 5、15、30、60 秒重试，期间其他文件可继续处理。编码参数错误会正常报错。
+
+从旧版升级时，等正在进行的任务完成，停止监控后点击「服务器更新」或「检查更新」。升级后保持「强制压缩」关闭，再点「开始自动监控与压缩」。程序会重新扫描并跳过已有同名 MP4 的视频。
 
 ## 🛡️ Syncthing / 边录边传 4 重安全防护
 

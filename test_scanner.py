@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import sys
 import time
 import unittest
@@ -10,7 +11,9 @@ from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import QApplication
 
-from config import WatchConfig, resolve_output_dir
+from compression_worker import VideoCompressorWorker
+from compressor import SourceReadError, VideoCompressor
+from config import CompressionConfig, WatchConfig, resolve_output_dir
 from main_window import ManualDropList, MainWindow
 from scanner import FileStatus
 from scanner import FolderWatcherWorker
@@ -273,6 +276,37 @@ class StartupAndDropTests(unittest.TestCase):
                     patch.object(sys, "executable", str(app_dir / "IMM-Compressor.exe")):
                 self.assertEqual(utils._bundled_bin_dir(), internal_bin)
 
+    def test_window_shows_pause_then_recovery_and_keeps_list(self):
+        def until(condition):
+            deadline = time.monotonic() + 3
+            while not condition() and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertTrue(condition())
+
+        with TemporaryDirectory() as d, patch("main_window.QTimer.singleShot"), \
+                patch.object(VideoCompressorWorker, "POLL_SECONDS", 0.02), \
+                patch.object(VideoCompressorWorker, "RECOVERY_SECONDS", 0.05):
+            root = Path(d) / "视频"
+            root.mkdir()
+            (root / "等待.mkv").touch()
+            window = MainWindow()
+            window.edit_watch_dir.setText(str(root))
+            window.chk_auto_start.setChecked(False)
+            window.spin_min_stable.setValue(180)
+            window.start_watching()
+            try:
+                until(lambda: window.table.rowCount() == 1)
+                offline = root.rename(root.with_name("已断开"))
+                until(lambda: "暂停" in window.status_text.text())
+                self.assertEqual(window.table.rowCount(), 1)
+                offline.rename(root)
+                until(lambda: "暂停" not in window.status_text.text())
+                self.assertIn("已恢复", window.log_box.toPlainText())
+            finally:
+                window.stop_watching()
+                window.close()
+
 
 class CloudSyncSafetyTests(unittest.TestCase):
     """云盘同步会保留原始修改时间、元数据可能先于内容到达，必须防止压到不完整的视频。"""
@@ -359,6 +393,160 @@ class CloudSyncSafetyTests(unittest.TestCase):
         self.assertTrue(dst.exists())
 
 
+class OutageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "挂载目录"
+        self.root.mkdir()
+        self.out = Path(tmp.name) / "压缩视频"
+        self.worker = VideoCompressorWorker(CompressionConfig(), self.root)
+        self.worker.POLL_SECONDS = 0.02
+        self.worker.RECOVERY_SECONDS = 0.08
+        self.worker.READ_BACKOFF = (0.02, 0.03)
+        self.idle, self.paused, self.resumed = Event(), Event(), Event()
+        self.states = []
+        self.worker.file_progress_signal.connect(
+            lambda p, s, n: self.states.append((p, s)), Qt.DirectConnection)
+        self.worker.queue_idle_signal.connect(self.idle.set, Qt.DirectConnection)
+        self.worker.storage_signal.connect(
+            lambda down: (self.paused if down else self.resumed).set(), Qt.DirectConnection)
+        self.addCleanup(self.stop_worker)
+
+    def stop_worker(self):
+        self.worker.stop()
+        self.assertTrue(self.worker.wait(3000))
+
+    def add(self, name, cfg=None):
+        src = self.root / f"{name}.mkv"
+        src.write_bytes(b"video")
+        self.worker.enqueue(src, cfg, out_dir=self.out)
+        return src
+
+    def test_unmount_during_first_of_35_then_retry_in_order(self):
+        started = Event()
+        attempts = []
+        cfg = CompressionConfig(cq_value=29)
+        sources = [self.add(i, cfg) for i in range(35)]
+
+        def compress(comp, src, out_dir, progress_cb):
+            attempts.append((src, comp.cfg, out_dir))
+            if len(attempts) == 1:
+                started.set()
+                comp.interrupted.wait(2)
+                raise InterruptedError()
+
+        with patch.object(VideoCompressor, "compress", compress):
+            self.worker.start()
+            self.assertTrue(started.wait(2))
+            offline = self.root.rename(self.root.with_name("临时离线"))
+            self.assertTrue(self.paused.wait(2))
+            self.worker.enqueue(sources[0])
+            self.worker.force_enqueue(sources[20])
+            self.assertTrue(self.worker.is_busy())
+            self.assertFalse(self.idle.wait(0.12))
+            self.assertEqual(len(attempts), 1)
+            offline.rename(self.root)
+            self.assertTrue(self.resumed.wait(2))
+            self.assertTrue(self.idle.wait(3))
+        self.assertEqual(attempts, [(p, cfg, self.out) for p in [sources[0], *sources]])
+        self.assertIn((sources[0], FileStatus.OFFLINE), self.states)
+        self.assertEqual([p for p, s in self.states if s == FileStatus.COMPLETED], sources)
+        self.assertNotIn(FileStatus.FAILED, [s for _, s in self.states])
+
+    def test_disconnected_before_dispatch_cancel_and_stop(self):
+        cancelled, pending = self.add(1), self.add(2)
+        self.root.rename(self.root.with_name("离线"))
+        with patch.object(VideoCompressor, "compress") as compress:
+            self.worker.start()
+            self.assertTrue(self.paused.wait(2))
+            self.assertTrue(self.worker.cancel_queued(cancelled))
+            self.assertFalse(self.worker.cancel_queued(cancelled))
+            self.assertTrue(self.worker.is_busy())
+            self.stop_worker()
+            compress.assert_not_called()
+        self.assertNotIn((pending, FileStatus.FAILED), self.states)
+
+    def test_parallel_tasks_pause_and_resume_without_duplicates(self):
+        self.worker.c_cfg.max_workers = 2
+        sources = [self.add(i) for i in range(5)]
+        started = [Event(), Event()]
+        done = []
+
+        def compress(comp, src, **kwargs):
+            i = sources.index(src)
+            if i < 2 and not started[i].is_set():
+                started[i].set()
+                comp.interrupted.wait(2)
+                raise InterruptedError()
+            done.append(src)
+
+        with patch.object(VideoCompressor, "compress", compress):
+            self.worker.start()
+            self.assertTrue(all(e.wait(2) for e in started))
+            offline = self.root.rename(self.root.with_name("离线"))
+            self.assertTrue(self.paused.wait(2))
+            self.assertTrue(self.worker.cancel_queued(sources[3]))
+            offline.rename(self.root)
+            self.assertTrue(self.idle.wait(3))
+        self.assertCountEqual(done, [sources[0], sources[1], sources[2], sources[4]])
+
+    def test_brief_read_loss_retries_even_if_root_has_returned(self):
+        src = self.add(1)
+        with patch.object(VideoCompressor, "compress", side_effect=[
+                FileNotFoundError(2, "path not found", str(src)), SourceReadError("I/O"), None]) as encode:
+            self.worker.start()
+            self.assertTrue(self.idle.wait(2))
+        self.assertEqual(encode.call_count, 3)
+        self.assertEqual(self.states[-1], (src, FileStatus.COMPLETED))
+        self.assertFalse(self.paused.is_set())
+
+    def test_deleted_file_is_bounded_and_codec_errors_are_not_retried(self):
+        gone = self.add("gone")
+        bad = self.add("codec")
+        ok = self.add("ok")
+        calls = []
+
+        def compress(src, **kwargs):
+            calls.append(src)
+            if src == gone:
+                raise FileNotFoundError(2, "missing", str(src))
+            if src == bad:
+                raise RuntimeError("encoder error")
+
+        with patch.object(VideoCompressor, "compress", side_effect=compress):
+            self.worker.start()
+            self.assertTrue(self.idle.wait(2))
+        self.assertEqual(calls, [gone, bad, ok, gone, gone])
+        self.assertIn((ok, FileStatus.COMPLETED), self.states)
+        self.assertCountEqual([p for p, s in self.states if s == FileStatus.FAILED], [gone, bad])
+
+    def test_interrupted_output_never_looks_complete(self):
+        src = self.add("视频")
+        comp = VideoCompressor(CompressionConfig(video_codec="copy"), lambda _: None, lambda: False)
+
+        def encode(cmd, *_args):
+            Path(cmd[-1]).write_bytes(b"incomplete")
+            self.assertFalse(FolderWatcherWorker._has_compressed_output(src, self.out))
+            raise SourceReadError("I/O")
+
+        with patch("compressor.probe_duration", return_value=30), patch.object(comp, "_run_encode", encode):
+            with self.assertRaises(SourceReadError):
+                comp.compress(src, self.out)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(src.read_bytes(), b"video")
+
+    def test_no_empty_snapshot_during_outage(self):
+        watch = FolderWatcherWorker(WatchConfig(watch_dir=str(self.root), enable_timer=False))
+        snapshots = []
+        watch.scan_completed_signal.connect(snapshots.append, Qt.DirectConnection)
+        with patch.object(watch, "scan_once", side_effect=OSError("已断开")):
+            watch.run()
+        self.root.rename(self.root.with_name("离线"))
+        watch.run()
+        self.assertEqual(snapshots, [])
+
+
 class ServerUpdaterTests(unittest.TestCase):
     def test_123pan_manifest_uses_full_urls(self) -> None:
         import json
@@ -419,6 +607,51 @@ class EncodeIntegrationTests(unittest.TestCase):
         src = self.make_source("a.mkv", "-crf", "18")
         dst = self.compress(src, video_codec="libx264", preset="p4", cq_value=30)
         self.assertGreater(utils.probe_duration(dst), 2.5)
+
+    def test_real_ffmpeg_interruption_then_one_complete_output(self):
+        src = self.make_source("断线恢复.mkv", "-crf", "18")
+        out = self.root / "out"
+        cfg = CompressionConfig(video_codec="libx264", output_prefix="", cq_value=32)
+        worker = VideoCompressorWorker(cfg, self.root)
+        worker.POLL_SECONDS = 0.03
+        worker.RECOVERY_SECONDS = 0.1
+        down, paused, idle = Event(), Event(), Event()
+        states = []
+        worker.file_progress_signal.connect(lambda p, s, n: states.append(s), Qt.DirectConnection)
+        worker.storage_signal.connect(lambda offline: paused.set() if offline else None, Qt.DirectConnection)
+        worker.queue_idle_signal.connect(idle.set, Qt.DirectConnection)
+        worker.log_signal.connect(self.logs.append, Qt.DirectConnection)
+        build = VideoCompressor.build_command
+
+        def slow_first_encode(comp, *args, **kwargs):
+            cmd = build(comp, *args, **kwargs)
+            if not paused.is_set():
+                cmd.insert(cmd.index("-i"), "-re")
+            return cmd
+
+        # 仅模拟挂载状态。编码、终止子进程、清理、重启和时长检查使用真正的 FFmpeg。
+        with patch("compression_worker.directory_available", side_effect=lambda _: not down.is_set()), \
+                patch.object(VideoCompressor, "build_command", slow_first_encode):
+            worker.enqueue(src, out_dir=out)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 10
+                while not list(out.glob(".imm-*.part.mp4")) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(list(out.glob(".imm-*.part.mp4")), self.logs)
+                self.assertFalse((out / "断线恢复.mp4").exists())
+                down.set()
+                self.assertTrue(paused.wait(3))
+                down.clear()
+                self.assertTrue(idle.wait(15), self.logs)
+            finally:
+                worker.stop()
+                self.assertTrue(worker.wait(3000))
+        self.assertIn(FileStatus.OFFLINE, states)
+        self.assertNotIn(FileStatus.FAILED, states)
+        self.assertEqual(states[-1], FileStatus.COMPLETED)
+        self.assertEqual(list(out.iterdir()), [out / "断线恢复.mp4"])
+        self.assertGreater(utils.probe_duration(out / "断线恢复.mp4"), 2.5)
 
     def test_ycgco_tagged_source_is_encoded(self) -> None:
         # 手机投屏(scrcpy)录像常带 ycgco 标记，像素格式转换遇到它会直接失败。

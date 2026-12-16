@@ -2,16 +2,15 @@
 """后台文件夹遍历监控器：检测视频文件状态、文件锁定/写入状态及已压缩判定。"""
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event
 from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
 from config import OUTPUT_DIR_NAME, VIDEO_EXTS, WatchConfig, is_under_dir, resolve_output_dir
-from utils import check_file_writing_status, probe_duration
+from utils import check_file_writing_status, directory_available, probe_duration
 
 
 class FileStatus:
@@ -22,6 +21,8 @@ class FileStatus:
     SKIPPED_WRITING = "⏳ 暂跳过 (正在录制/写入)"
     FAILED = "❌ 压缩失败"
     RETRY_LATER = "⏳ 源文件未同步完整，稍后重试"
+    OFFLINE = "⏸ 来源掉线，恢复后重试"
+    RETRY_READ = "⏳ 暂时无法读取，等待重试"
 
 
 @dataclass
@@ -42,8 +43,7 @@ class FolderWatcherWorker(QThread):
     def __init__(self, watch_cfg: WatchConfig) -> None:
         super().__init__()
         self.watch_cfg = watch_cfg
-        self._stop_requested = False
-        self._stop_lock = Lock()
+        self._stopped = Event()
         self.known_status_map: dict[str, tuple[str, int]] = {}  # filepath_str -> (status, progress)
         self.forced_paths: set[str] = set()
         self.excluded_paths = {self._path_key(Path(p)) for p in watch_cfg.excluded_paths}
@@ -57,12 +57,10 @@ class FolderWatcherWorker(QThread):
             return str(path.absolute()).casefold()
 
     def stop(self) -> None:
-        with self._stop_lock:
-            self._stop_requested = True
+        self._stopped.set()
 
     def is_stopped(self) -> bool:
-        with self._stop_lock:
-            return self._stop_requested
+        return self._stopped.is_set()
 
     def update_file_status(self, file_path: Path, status: str, progress: int = 0) -> None:
         self.known_status_map[str(file_path)] = (status, progress)
@@ -113,6 +111,8 @@ class FolderWatcherWorker(QThread):
                 if item.is_file() and item.suffix.casefold() in VIDEO_EXTS
             }
             for candidate in output_dir.iterdir():
+                if candidate.name.startswith(".imm-") and ".part." in candidate.name:
+                    continue
                 if not candidate.is_file() or candidate.suffix.casefold() != ".mp4":
                     continue
 
@@ -141,7 +141,7 @@ class FolderWatcherWorker(QThread):
     def scan_once(self) -> list[ScannedFile]:
         cfg = self.watch_cfg
         root_path = Path(cfg.watch_dir)
-        if not cfg.watch_dir or not root_path.exists():
+        if not cfg.watch_dir or not directory_available(root_path):
             return []
 
         try:
@@ -149,6 +149,8 @@ class FolderWatcherWorker(QThread):
                 candidates = [p for p in root_path.rglob("*") if p.is_file()]
             else:
                 candidates = [p for p in root_path.iterdir() if p.is_file()]
+        except OSError:
+            raise  # 交给 run() 保留列表，避免误发空快照
         except Exception as exc:
             self.log_signal.emit(f"扫描文件夹失败: {exc}")
             return []
@@ -179,9 +181,15 @@ class FolderWatcherWorker(QThread):
             path_str = str(p)
 
             # 已经有记忆的状态（如正在压缩/已完成/失败）
-            if path_str in self.known_status_map:
-                st, pct = self.known_status_map[path_str]
-                size_mb = p.stat().st_size / (1024 * 1024) if p.exists() else 0
+            try:
+                size_mb = p.stat().st_size / (1024 * 1024)
+            except OSError:
+                if not directory_available(root_path):
+                    return []
+                continue  # 扫描中单个文件被移动或删除
+            known = self.known_status_map.get(path_str)
+            if known is not None:
+                st, pct = known
                 results.append(ScannedFile(
                     file_path=p,
                     rel_path=rel_str,
@@ -199,7 +207,7 @@ class FolderWatcherWorker(QThread):
                         p, resolve_output_dir(p, cfg.output_root, root_path))):
                 st, pct = FileStatus.SKIPPED_ALREADY, 100
                 self.known_status_map[path_str] = (st, pct)
-                results.append(ScannedFile(p, rel_str, p.stat().st_size / (1024 * 1024), 0.0, st, pct))
+                results.append(ScannedFile(p, rel_str, size_mb, 0.0, st, pct))
                 continue
 
             # 2. 检查文件是否正在被录制/写入独占中（多重防护），支持用户手动强制跳过检测
@@ -210,12 +218,11 @@ class FolderWatcherWorker(QThread):
                         st_desc = f"⏳ 暂跳过 (还需 {remaining_sec}s 冷却)"
                     else:
                         st_desc = f"⏳ 暂跳过 ({reason})"
-                    results.append(ScannedFile(p, rel_str, p.stat().st_size / (1024 * 1024), 0.0, st_desc, 0))
+                    results.append(ScannedFile(p, rel_str, size_mb, 0.0, st_desc, 0))
                     continue
 
             # 3. 正常可压缩文件
             dur = probe_duration(p)
-            size_mb = p.stat().st_size / (1024 * 1024)
             st, pct = FileStatus.WAITING, 0
             self.known_status_map[path_str] = (st, pct)
             results.append(ScannedFile(p, rel_str, size_mb, dur, st, pct))
@@ -224,21 +231,25 @@ class FolderWatcherWorker(QThread):
 
     def run(self) -> None:
         self.status_signal.emit("后台监控已启动")
+        root = Path(self.watch_cfg.watch_dir)
         while not self.is_stopped():
-            scanned = self.scan_once()
+            # 掉线保留上一次列表。即使在枚举或探测途中断开，也不能让监控线程退出。
+            try:
+                scanned = self.scan_once() if directory_available(root) else None
+            except OSError as exc:
+                self.log_signal.emit(f"扫描中断，稍后重试：{exc}")
+                scanned = None
             if self.is_stopped():
                 break
-
-            self.scan_completed_signal.emit(scanned)
+            online = scanned is not None and directory_available(root)
+            if online:
+                self.scan_completed_signal.emit(scanned)
 
             # 定时循环等待
             if not self.watch_cfg.enable_timer:
                 break
 
-            interval = max(3, self.watch_cfg.interval_sec)
-            for _ in range(interval):
-                if self.is_stopped():
-                    break
-                time.sleep(1)
+            interval = max(3, self.watch_cfg.interval_sec) if online else 2
+            self._stopped.wait(interval)
 
         self.status_signal.emit("后台监控已停止")

@@ -26,5 +26,5 @@ if (-not $Notes) { $Notes = (git log -1 --pretty=%s) }
 
 $nodeArgs = @($tool, '--app', $App, '--file', $zip, '--version', $version, '--notes', $Notes)
 if ($New) { $nodeArgs += '--new' }
-& node @args
+& node @nodeArgs
 if ($LASTEXITCODE -ne 0) { throw "发布到 123 云盘失败（先跑: node `"$tool`" --app $App --check）" }

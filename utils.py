@@ -33,6 +33,14 @@ def now_str() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def directory_available(root: Path) -> bool:
+    """虚拟盘卸载或网络共享断开时，查询目录本身也可能抛出 OSError。"""
+    try:
+        return root.is_dir()
+    except OSError:
+        return False
+
+
 def run_cmd(cmd: list[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess[str]:
     """运行外部命令并捕获文本输出。安全捕获 FileNotFoundError。"""
     try:
